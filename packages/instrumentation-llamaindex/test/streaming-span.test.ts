@@ -96,6 +96,7 @@ describe("genericWrapper streaming span lifecycle", () => {
     ["null", null, "null"],
     ["a string", "boom", "boom"],
     ["a plain object", { code: 42 }, "[object Object]"],
+    ["an object without a prototype", Object.create(null), "Unknown error"],
   ];
 
   for (const [label, thrown, expectedMessage] of nonErrorThrows) {

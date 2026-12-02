@@ -42,6 +42,17 @@ export function bindAsyncGenerator<T = unknown, TReturn = any, TNext = unknown>(
   };
 }
 
+function toError(value: unknown): Error {
+  if (value instanceof Error) {
+    return value;
+  }
+  try {
+    return new Error(String(value));
+  } catch {
+    return new Error("Unknown error");
+  }
+}
+
 export async function* generatorWrapper(
   streamingResult: AsyncGenerator,
   ctx: Context,
@@ -55,7 +66,7 @@ export async function* generatorWrapper(
   } catch (err) {
     if (!fnCalled) {
       fnCalled = true;
-      fn(err instanceof Error ? err : new Error(String(err)));
+      fn(toError(err));
     }
     throw err;
   } finally {
