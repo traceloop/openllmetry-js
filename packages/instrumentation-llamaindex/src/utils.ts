@@ -43,10 +43,10 @@ export function bindAsyncGenerator<T = unknown, TReturn = any, TNext = unknown>(
 }
 
 function toError(value: unknown): Error {
-  if (value instanceof Error) {
-    return value;
-  }
   try {
+    if (value instanceof Error) {
+      return value;
+    }
     return new Error(String(value));
   } catch {
     return new Error("Unknown error");

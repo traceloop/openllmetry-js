@@ -97,6 +97,15 @@ describe("genericWrapper streaming span lifecycle", () => {
     ["a string", "boom", "boom"],
     ["a plain object", { code: 42 }, "[object Object]"],
     ["an object without a prototype", Object.create(null), "Unknown error"],
+    [
+      "a revoked proxy",
+      (() => {
+        const r = Proxy.revocable({}, {});
+        r.revoke();
+        return r.proxy;
+      })(),
+      "Unknown error",
+    ],
   ];
 
   for (const [label, thrown, expectedMessage] of nonErrorThrows) {
