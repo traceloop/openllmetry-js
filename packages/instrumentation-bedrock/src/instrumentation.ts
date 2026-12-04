@@ -818,10 +818,19 @@ export class BedrockInstrumentation extends InstrumentationBase {
                 ],
               }
             : {}),
-          [ATTR_GEN_AI_USAGE_INPUT_TOKENS]: response["prompt_token_count"],
-          [ATTR_GEN_AI_USAGE_OUTPUT_TOKENS]: response["generation_token_count"],
-          [SpanAttributes.GEN_AI_USAGE_TOTAL_TOKENS]:
-            response["prompt_token_count"] + response["generation_token_count"],
+          // Streamed chunks carry prompt_token_count: null (the counts come from
+          // the invocation metrics on the last chunk), so don't overwrite them.
+          ...(response["prompt_token_count"] != null
+            ? {
+                [ATTR_GEN_AI_USAGE_INPUT_TOKENS]:
+                  response["prompt_token_count"],
+                [ATTR_GEN_AI_USAGE_OUTPUT_TOKENS]:
+                  response["generation_token_count"],
+                [SpanAttributes.GEN_AI_USAGE_TOTAL_TOKENS]:
+                  response["prompt_token_count"] +
+                  response["generation_token_count"],
+              }
+            : {}),
           ...(this._shouldSendPrompts()
             ? {
                 [ATTR_GEN_AI_OUTPUT_MESSAGES]: formatOutputMessage(

@@ -325,5 +325,13 @@ describe("Test Meta with AWS Bedrock Instrumentation", () => {
           ],
       );
     }
+
+    // The invocation metrics are the only place a streamed Llama response
+    // reports input tokens, so the total must be input + output.
+    assert.strictEqual(
+      attributes[SpanAttributes.GEN_AI_USAGE_TOTAL_TOKENS],
+      (attributes[ATTR_GEN_AI_USAGE_INPUT_TOKENS] as number) +
+        (attributes[ATTR_GEN_AI_USAGE_OUTPUT_TOKENS] as number),
+    );
   });
 });
