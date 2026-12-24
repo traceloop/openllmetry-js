@@ -147,6 +147,7 @@ async function processImageInRequest(
 export function setImageGenerationRequestAttributes(
   span: Span,
   params: ImageGenerateParams,
+  shouldSendPrompts = true,
 ): void {
   const attributes: Attributes = {};
 
@@ -170,7 +171,7 @@ export function setImageGenerationRequestAttributes(
     attributes["gen_ai.request.image.count"] = params.n;
   }
 
-  if (params.prompt) {
+  if (shouldSendPrompts && params.prompt) {
     attributes[ATTR_GEN_AI_INPUT_MESSAGES] = JSON.stringify([
       { role: "user", parts: [{ type: "text", content: params.prompt }] },
     ]);
@@ -187,6 +188,7 @@ export async function setImageEditRequestAttributes(
   span: Span,
   params: ImageEditParams,
   uploadCallback?: ImageUploadCallback,
+  shouldSendPrompts = true,
 ): Promise<void> {
   const attributes: Attributes = {};
 
@@ -202,7 +204,7 @@ export async function setImageEditRequestAttributes(
     attributes["gen_ai.request.image.count"] = params.n;
   }
 
-  if (params.prompt) {
+  if (shouldSendPrompts && params.prompt) {
     attributes[ATTR_GEN_AI_INPUT_MESSAGES] = JSON.stringify([
       { role: "user", parts: [{ type: "text", content: params.prompt }] },
     ]);
@@ -210,6 +212,7 @@ export async function setImageEditRequestAttributes(
 
   // Process input image if upload callback is available
   if (
+    shouldSendPrompts &&
     params.image &&
     uploadCallback &&
     span.spanContext().traceId &&
@@ -259,6 +262,7 @@ export async function setImageVariationRequestAttributes(
   span: Span,
   params: ImageCreateVariationParams,
   uploadCallback?: ImageUploadCallback,
+  shouldSendPrompts = true,
 ): Promise<void> {
   const attributes: Attributes = {};
 
@@ -276,6 +280,7 @@ export async function setImageVariationRequestAttributes(
 
   // Process input image if upload callback is available
   if (
+    shouldSendPrompts &&
     params.image &&
     uploadCallback &&
     span.spanContext().traceId &&
@@ -315,6 +320,7 @@ export async function setImageGenerationResponseAttributes(
   uploadCallback?: ImageUploadCallback,
   instrumentationConfig?: { enrichTokens?: boolean },
   params?: any,
+  shouldSendPrompts = true,
 ): Promise<void> {
   const attributes: Attributes = {};
 
@@ -352,7 +358,7 @@ export async function setImageGenerationResponseAttributes(
     }
   }
 
-  if (response.data && response.data.length > 0) {
+  if (shouldSendPrompts && response.data && response.data.length > 0) {
     const firstImage = response.data[0];
     let imageOutputUrl: string | undefined;
 
@@ -420,10 +426,13 @@ export function wrapImageGeneration(
   tracer: ReturnType<typeof trace.getTracer>,
   uploadCallback?: ImageUploadCallback,
   instrumentationConfig?: { enrichTokens?: boolean },
+  shouldSendPrompts: () => boolean = () => true,
 ) {
   return function (original: (...args: any[]) => any) {
     return function (this: any, ...args: any[]) {
       const params = args[0] as ImageGenerateParams;
+      // Read once, while the caller's context is active.
+      const sendPrompts = shouldSendPrompts();
 
       const span = tracer.startSpan(`image_generation ${params.model}`, {
         kind: SpanKind.CLIENT,
@@ -440,13 +449,14 @@ export function wrapImageGeneration(
         return response
           .then(async (result: any) => {
             try {
-              setImageGenerationRequestAttributes(span, params);
+              setImageGenerationRequestAttributes(span, params, sendPrompts);
               await setImageGenerationResponseAttributes(
                 span,
                 result,
                 uploadCallback,
                 instrumentationConfig,
                 params,
+                sendPrompts,
               );
               return result;
             } catch (error) {
@@ -463,7 +473,7 @@ export function wrapImageGeneration(
           });
       } else {
         try {
-          setImageGenerationRequestAttributes(span, params);
+          setImageGenerationRequestAttributes(span, params, sendPrompts);
           return response;
         } catch (error) {
           span.recordException(error as Error);
@@ -480,10 +490,13 @@ export function wrapImageEdit(
   tracer: ReturnType<typeof trace.getTracer>,
   uploadCallback?: ImageUploadCallback,
   instrumentationConfig?: { enrichTokens?: boolean },
+  shouldSendPrompts: () => boolean = () => true,
 ) {
   return function (original: (...args: any[]) => any) {
     return function (this: any, ...args: any[]) {
       const params = args[0] as ImageEditParams;
+      // Read once, while the caller's context is active.
+      const sendPrompts = shouldSendPrompts();
 
       const span = tracer.startSpan(`image_edit ${params.model}`, {
         kind: SpanKind.CLIENT,
@@ -498,6 +511,7 @@ export function wrapImageEdit(
         span,
         params,
         uploadCallback,
+        sendPrompts,
       ).catch((error) => {
         console.error("Error setting image edit request attributes:", error);
       });
@@ -515,6 +529,7 @@ export function wrapImageEdit(
                 uploadCallback,
                 instrumentationConfig,
                 params,
+                sendPrompts,
               );
               return result;
             } catch (error) {
@@ -548,10 +563,13 @@ export function wrapImageVariation(
   tracer: ReturnType<typeof trace.getTracer>,
   uploadCallback?: ImageUploadCallback,
   instrumentationConfig?: { enrichTokens?: boolean },
+  shouldSendPrompts: () => boolean = () => true,
 ) {
   return function (original: (...args: any[]) => any) {
     return function (this: any, ...args: any[]) {
       const params = args[0] as ImageCreateVariationParams;
+      // Read once, while the caller's context is active.
+      const sendPrompts = shouldSendPrompts();
 
       const span = tracer.startSpan(`image_variation ${params.model}`, {
         kind: SpanKind.CLIENT,
@@ -572,6 +590,7 @@ export function wrapImageVariation(
                 span,
                 params,
                 uploadCallback,
+                sendPrompts,
               );
               await setImageGenerationResponseAttributes(
                 span,
@@ -579,6 +598,7 @@ export function wrapImageVariation(
                 uploadCallback,
                 instrumentationConfig,
                 params,
+                sendPrompts,
               );
               return result;
             } catch (error) {
