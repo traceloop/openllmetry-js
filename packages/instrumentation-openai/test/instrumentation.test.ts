@@ -419,6 +419,23 @@ describe("Test OpenAI instrumentation", async function () {
       assert.strictEqual(spans.length, 1);
       assert.strictEqual(spans[0].status.code, SpanStatusCode.ERROR);
     });
+
+    it("should keep the response when a later read fails", async () => {
+      const client = await clientFor([
+        created,
+        completed,
+        { type: "error", error: { message: "boom" } } as { type: string },
+      ]);
+      await assert.rejects(async () => {
+        for await (const _event of await client.responses.create(params)) {
+          // Read until the error
+        }
+      });
+
+      assertComplete();
+      const [span] = memoryExporter.getFinishedSpans();
+      assert.strictEqual(span.status.code, SpanStatusCode.ERROR);
+    });
   });
 
   it("should set cache read input tokens in span for responses with cached tokens", async () => {

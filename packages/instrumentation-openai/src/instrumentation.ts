@@ -664,15 +664,13 @@ export class OpenAIInstrumentation extends InstrumentationBase {
           yield event;
         }
       } catch (err) {
-        plugin._endSpanWithError(span, err);
+        plugin._recordError(span, err);
         throw err;
       } finally {
-        // Also reached when the caller stops reading early.
-        if (span.isRecording()) {
-          context.with(execContext, () =>
-            plugin._endResponsesSpan(span, result, finished),
-          );
-        }
+        // Also reached after an error, and when the caller stops reading early.
+        context.with(execContext, () =>
+          plugin._endResponsesSpan(span, result, finished),
+        );
       }
     };
     target.iterator = () => {
