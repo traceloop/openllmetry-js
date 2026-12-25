@@ -17,7 +17,7 @@
 
 import * as assert from "assert";
 
-import { context } from "@opentelemetry/api";
+import { context, SpanStatusCode } from "@opentelemetry/api";
 import { AsyncHooksContextManager } from "@opentelemetry/context-async-hooks";
 import {
   NodeTracerProvider,
@@ -231,6 +231,211 @@ describe("Test OpenAI instrumentation", async function () {
     assert.deepEqual(span.attributes[ATTR_GEN_AI_RESPONSE_FINISH_REASONS], [
       "stop",
     ]);
+  });
+
+  describe("responses (streaming)", () => {
+    const response = {
+      id: "resp_1",
+      object: "response",
+      status: "completed",
+      model: "gpt-4.1-mini-2025-04-14",
+      output: [
+        {
+          id: "msg_1",
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [
+            { type: "output_text", text: "Hello", annotations: [] },
+            { type: "output_text", text: " there!", annotations: [] },
+          ],
+        },
+      ],
+      usage: {
+        input_tokens: 3,
+        output_tokens: 2,
+        total_tokens: 5,
+        input_tokens_details: { cached_tokens: 1 },
+      },
+    };
+    const created = {
+      type: "response.created",
+      response: { ...response, status: "in_progress", output: [], usage: null },
+    };
+    const delta = {
+      type: "response.output_text.delta",
+      item_id: "msg_1",
+      output_index: 0,
+      content_index: 0,
+      delta: "Hello",
+    };
+    const completed = { type: "response.completed", response };
+    const params = {
+      model: "gpt-4.1-mini",
+      input: "Say hello",
+      stream: true,
+    } as const;
+
+    async function clientFor(events: { type: string }[]) {
+      const { OpenAI } = await import("openai");
+      const body = events
+        .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+        .join("");
+      return new OpenAI({
+        apiKey: "test",
+        maxRetries: 0,
+        fetch: async () =>
+          new Response(body, {
+            headers: { "content-type": "text/event-stream" },
+          }),
+      });
+    }
+
+    function assertComplete() {
+      const spans = memoryExporter.getFinishedSpans();
+      assert.strictEqual(spans.length, 1);
+      const { attributes } = spans[0];
+      assert.strictEqual(attributes[ATTR_GEN_AI_USAGE_INPUT_TOKENS], 3);
+      assert.strictEqual(attributes[ATTR_GEN_AI_USAGE_OUTPUT_TOKENS], 2);
+      assert.strictEqual(
+        attributes[ATTR_GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS],
+        1,
+      );
+      assert.deepStrictEqual(attributes[ATTR_GEN_AI_RESPONSE_FINISH_REASONS], [
+        "stop",
+      ]);
+      const [message] = JSON.parse(
+        attributes[ATTR_GEN_AI_OUTPUT_MESSAGES] as string,
+      );
+      assert.strictEqual(message.parts[0].content, "Hello there!");
+    }
+
+    it("should record output and token usage", async () => {
+      const client = await clientFor([created, delta, completed]);
+      const stream = await client.responses.create(params);
+      assert.strictEqual(memoryExporter.getFinishedSpans().length, 0);
+
+      const types: string[] = [];
+      for await (const event of stream) {
+        types.push(event.type);
+      }
+
+      assert.deepStrictEqual(types, [
+        "response.created",
+        "response.output_text.delta",
+        "response.completed",
+      ]);
+      assertComplete();
+    });
+
+    it("should keep the SDK promise and Stream", async () => {
+      const client = await clientFor([completed]);
+      const { data } = await client.responses.create(params).withResponse();
+      assert.ok(data.controller);
+      for await (const _event of data) {
+        // Read to the end
+      }
+      assertComplete();
+    });
+
+    it("should record output and token usage for tee()", async () => {
+      const client = await clientFor([created, delta, completed]);
+      const [left, right] = (await client.responses.create(params)).tee();
+      for (const stream of [left, right]) {
+        let count = 0;
+        for await (const _event of stream) {
+          count++;
+        }
+        assert.strictEqual(count, 3);
+      }
+      assertComplete();
+    });
+
+    it("should end the span when the caller stops reading early", async () => {
+      const client = await clientFor([created, delta, completed]);
+      for await (const event of await client.responses.create(params)) {
+        if (event.type === "response.output_text.delta") break;
+      }
+
+      const [span] = memoryExporter.getFinishedSpans();
+      assert.ok(span);
+      assert.strictEqual(
+        span.attributes[ATTR_GEN_AI_RESPONSE_FINISH_REASONS],
+        undefined,
+      );
+      assert.strictEqual(
+        span.attributes[ATTR_GEN_AI_OUTPUT_MESSAGES],
+        undefined,
+      );
+    });
+
+    it("should end the span when the stream is cancelled before a read", async () => {
+      const client = await clientFor([created, delta, completed]);
+      const stream = await client.responses.create(params);
+      await stream.toReadableStream().cancel();
+
+      assert.strictEqual(memoryExporter.getFinishedSpans().length, 1);
+    });
+
+    for (const event of [
+      { type: "error", code: "server_error", message: "boom", param: null },
+      {
+        type: "response.failed",
+        response: {
+          ...response,
+          status: "failed",
+          error: { code: "server_error", message: "boom" },
+        },
+      },
+    ]) {
+      it(`should record the error of a yielded ${event.type} event`, async () => {
+        const client = await clientFor([created, event]);
+        const types: string[] = [];
+        for await (const { type } of await client.responses.create(params)) {
+          types.push(type);
+        }
+
+        assert.deepStrictEqual(types, ["response.created", event.type]);
+        const spans = memoryExporter.getFinishedSpans();
+        assert.strictEqual(spans.length, 1);
+        assert.strictEqual(spans[0].status.code, SpanStatusCode.ERROR);
+        assert.strictEqual(spans[0].status.message, "boom");
+        assert.strictEqual(spans[0].events[0].name, "exception");
+      });
+    }
+
+    it("should record an error raised while streaming", async () => {
+      const client = await clientFor([
+        created,
+        { type: "error", error: { message: "boom" } } as { type: string },
+      ]);
+      await assert.rejects(async () => {
+        for await (const _event of await client.responses.create(params)) {
+          // Read until the error
+        }
+      });
+
+      const spans = memoryExporter.getFinishedSpans();
+      assert.strictEqual(spans.length, 1);
+      assert.strictEqual(spans[0].status.code, SpanStatusCode.ERROR);
+    });
+
+    it("should keep the response when a later read fails", async () => {
+      const client = await clientFor([
+        created,
+        completed,
+        { type: "error", error: { message: "boom" } } as { type: string },
+      ]);
+      await assert.rejects(async () => {
+        for await (const _event of await client.responses.create(params)) {
+          // Read until the error
+        }
+      });
+
+      assertComplete();
+      const [span] = memoryExporter.getFinishedSpans();
+      assert.strictEqual(span.status.code, SpanStatusCode.ERROR);
+    });
   });
 
   it("should set cache read input tokens in span for responses with cached tokens", async () => {
