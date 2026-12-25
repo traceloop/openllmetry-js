@@ -132,7 +132,9 @@ import {
 
 interface ResponsesStreamEvent {
   type: string;
-  response?: ResponsesResult;
+  response?: ResponsesResult & { error?: { message?: string } | null };
+  /** Set on "error" events. */
+  message?: string;
 }
 
 const RESPONSES_FINAL_EVENTS = new Set([
@@ -609,10 +611,14 @@ export class OpenAIInstrumentation extends InstrumentationBase {
     );
   }
 
-  private _endSpanWithError(span: Span, err: unknown) {
+  private _recordError(span: Span, err: unknown) {
     const e = err instanceof Error ? err : new Error(String(err));
     span.recordException(e);
     span.setStatus({ code: SpanStatusCode.ERROR, message: e.message });
+  }
+
+  private _endSpanWithError(span: Span, err: unknown) {
+    this._recordError(span, err);
     span.end();
   }
 
@@ -637,14 +643,23 @@ export class OpenAIInstrumentation extends InstrumentationBase {
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const plugin = this;
-    target.iterator = async function* () {
+    let started = false;
+    const instrumented = async function* () {
       let result: ResponsesResult = {};
       let finished = false;
+      started = true;
       try {
         for await (const event of { [Symbol.asyncIterator]: original }) {
           if (event.response) {
             result = event.response;
             finished = RESPONSES_FINAL_EVENTS.has(event.type);
+          }
+          // The SDK yields these events instead of throwing.
+          if (event.type === "error" || event.type === "response.failed") {
+            plugin._recordError(
+              span,
+              event.message ?? event.response?.error?.message ?? event.type,
+            );
           }
           yield event;
         }
@@ -659,6 +674,18 @@ export class OpenAIInstrumentation extends InstrumentationBase {
           );
         }
       }
+    };
+    target.iterator = () => {
+      const iterator = instrumented();
+      const originalReturn = iterator.return.bind(iterator);
+      iterator.return = (value) => {
+        // A generator that has not started does not run its finally block.
+        if (!started && span.isRecording()) {
+          span.end();
+        }
+        return originalReturn(value);
+      };
+      return iterator;
     };
   }
 

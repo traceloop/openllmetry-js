@@ -369,6 +369,41 @@ describe("Test OpenAI instrumentation", async function () {
       );
     });
 
+    it("should end the span when the stream is cancelled before a read", async () => {
+      const client = await clientFor([created, delta, completed]);
+      const stream = await client.responses.create(params);
+      await stream.toReadableStream().cancel();
+
+      assert.strictEqual(memoryExporter.getFinishedSpans().length, 1);
+    });
+
+    for (const event of [
+      { type: "error", code: "server_error", message: "boom", param: null },
+      {
+        type: "response.failed",
+        response: {
+          ...response,
+          status: "failed",
+          error: { code: "server_error", message: "boom" },
+        },
+      },
+    ]) {
+      it(`should record the error of a yielded ${event.type} event`, async () => {
+        const client = await clientFor([created, event]);
+        const types: string[] = [];
+        for await (const { type } of await client.responses.create(params)) {
+          types.push(type);
+        }
+
+        assert.deepStrictEqual(types, ["response.created", event.type]);
+        const spans = memoryExporter.getFinishedSpans();
+        assert.strictEqual(spans.length, 1);
+        assert.strictEqual(spans[0].status.code, SpanStatusCode.ERROR);
+        assert.strictEqual(spans[0].status.message, "boom");
+        assert.strictEqual(spans[0].events[0].name, "exception");
+      });
+    }
+
     it("should record an error raised while streaming", async () => {
       const client = await clientFor([
         created,
