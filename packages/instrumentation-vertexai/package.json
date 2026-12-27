@@ -39,17 +39,16 @@
   "dependencies": {
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/core": "^2.0.1",
-    "@opentelemetry/instrumentation": "^0.219.0",
+    "@opentelemetry/instrumentation": "^0.223.3",
     "@opentelemetry/semantic-conventions": "^1.40.0",
     "@traceloop/ai-semantic-conventions": "workspace:*",
-    "google-gax": "^4.0.0",
     "tslib": "^2.8.1"
   },
   "devDependencies": {
     "@google-cloud/aiplatform": "^4.4.0",
     "@google-cloud/vertexai": "^1.10.0",
-    "@opentelemetry/context-async-hooks": "^2.0.1",
-    "@opentelemetry/sdk-trace-base": "^2.0.1",
+    "@opentelemetry/context-async-hooks": "^2.12.2",
+    "@opentelemetry/sdk-trace-base": "^2.12.2",
     "@types/mocha": "^10.0.10",
     "ts-mocha": "^11.1.0"
   },
