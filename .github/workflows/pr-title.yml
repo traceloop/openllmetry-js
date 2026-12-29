@@ -1,0 +1,28 @@
+name: PR title
+
+# PRs are squash-merged with their title as the commit message, and lerna picks the next
+# version and writes the changelog from those messages, so titles must be conventional commits.
+# Separate from ci.yml so that editing a title or description doesn't rerun the tests.
+
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize]
+    branches:
+      - "main"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    name: PR title
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@2252a14e810aa9b85c2d560bd7070c802206ecf6 # v6.1.2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
