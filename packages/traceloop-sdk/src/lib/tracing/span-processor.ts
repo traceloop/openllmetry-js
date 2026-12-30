@@ -141,15 +141,16 @@ export const traceloopInstrumentationLibraries = [
   "@traceloop/node-server-sdk",
   "@traceloop/instrumentation-openai",
   "@traceloop/instrumentation-langchain",
-  "@traceloop/instrumentation-chroma",
+  "@traceloop/instrumentation-chromadb",
   "@traceloop/instrumentation-anthropic",
   "@traceloop/instrumentation-llamaindex",
   "@traceloop/instrumentation-vertexai",
+  "@traceloop/instrumentation-google-generativeai",
   "@traceloop/instrumentation-bedrock",
   "@traceloop/instrumentation-cohere",
   "@traceloop/instrumentation-pinecone",
   "@traceloop/instrumentation-qdrant",
-  "@traceloop/instrumentation-together",
+  "@traceloop/instrumentation-together-ai",
   "@traceloop/instrumentation-mcp",
 ];
 
