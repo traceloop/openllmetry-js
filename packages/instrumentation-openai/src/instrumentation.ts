@@ -17,6 +17,7 @@ import type * as openai from "openai";
 import {
   context,
   trace,
+  Context,
   Span,
   Attributes,
   SpanKind,
@@ -108,6 +109,10 @@ interface ResponsesResult {
   id?: string;
   model?: string;
   output_text?: string;
+  output?: {
+    type?: string;
+    content?: { type?: string; text?: string }[];
+  }[];
   status?: string;
   incomplete_details?: { reason?: string } | null;
   usage?: {
@@ -125,9 +130,31 @@ import {
   wrapImageVariation,
 } from "./image-wrappers";
 
+interface ResponsesStreamEvent {
+  type: string;
+  response?: ResponsesResult & { error?: { message?: string } | null };
+  /** Set on "error" events. */
+  message?: string;
+}
+
+const RESPONSES_FINAL_EVENTS = new Set([
+  "response.completed",
+  "response.incomplete",
+  "response.failed",
+]);
+
 type ResponsesPrototype = {
   prototype: { create: (...args: unknown[]) => unknown };
 };
+
+function getResponsesOutputText(result: ResponsesResult): string {
+  return (result.output ?? [])
+    .filter((item) => item.type === "message")
+    .flatMap((item) => item.content ?? [])
+    .filter((content) => content.type === "output_text")
+    .map((content) => content.text ?? "")
+    .join("");
+}
 
 function getResponsesClass(
   moduleExports: typeof openai,
@@ -369,22 +396,13 @@ export class OpenAIInstrumentation extends InstrumentationBase {
 
         if (type === RESPONSES_TYPE) {
           if (isStream) {
-            // Streaming for Responses API is not yet instrumented — close the
-            // span with request attributes only. Hook the promise so a failed
-            // API call still records the error on the span before it exports,
-            // and a success closes cleanly. The original stream is returned
-            // untouched to the caller.
+            // The caller gets the SDK's own promise and Stream back, because
+            // `responses.stream()` and `withResponse()` need them. The span
+            // ends when the caller finishes reading the stream.
             execPromise.then(
-              () => span.end(),
-              (err: unknown) => {
-                const e = err instanceof Error ? err : new Error(String(err));
-                span.recordException(e);
-                span.setStatus({
-                  code: SpanStatusCode.ERROR,
-                  message: e.message,
-                });
-                span.end();
-              },
+              (stream: unknown) =>
+                plugin._instrumentResponsesStream(span, execContext, stream),
+              (err: unknown) => plugin._endSpanWithError(span, err),
             );
             return context.bind(execContext, execPromise);
           }
@@ -591,6 +609,82 @@ export class OpenAIInstrumentation extends InstrumentationBase {
         attributes,
       },
     );
+  }
+
+  private _recordError(span: Span, err: unknown) {
+    const e = err instanceof Error ? err : new Error(String(err));
+    span.recordException(e);
+    span.setStatus({ code: SpanStatusCode.ERROR, message: e.message });
+  }
+
+  private _endSpanWithError(span: Span, err: unknown) {
+    this._recordError(span, err);
+    span.end();
+  }
+
+  /**
+   * Replaces the iterator of an SDK Stream in place, so that the span records
+   * the response carried by the stream's last event.
+   */
+  private _instrumentResponsesStream(
+    span: Span,
+    execContext: Context,
+    stream: unknown,
+  ) {
+    // Stream's async iterator, tee() and toReadableStream() all read from here.
+    const target = stream as {
+      iterator?: () => AsyncIterator<ResponsesStreamEvent>;
+    } | null;
+    const original = target?.iterator;
+    if (!target || typeof original !== "function") {
+      span.end();
+      return;
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const plugin = this;
+    let started = false;
+    const instrumented = async function* () {
+      let result: ResponsesResult = {};
+      let finished = false;
+      started = true;
+      try {
+        for await (const event of { [Symbol.asyncIterator]: original }) {
+          if (event.response) {
+            result = event.response;
+            finished = RESPONSES_FINAL_EVENTS.has(event.type);
+          }
+          // The SDK yields these events instead of throwing.
+          if (event.type === "error" || event.type === "response.failed") {
+            plugin._recordError(
+              span,
+              event.message ?? event.response?.error?.message ?? event.type,
+            );
+          }
+          yield event;
+        }
+      } catch (err) {
+        plugin._recordError(span, err);
+        throw err;
+      } finally {
+        // Also reached after an error, and when the caller stops reading early.
+        context.with(execContext, () =>
+          plugin._endResponsesSpan(span, result, finished),
+        );
+      }
+    };
+    target.iterator = () => {
+      const iterator = instrumented();
+      const originalReturn = iterator.return.bind(iterator);
+      iterator.return = (value) => {
+        // A generator that has not started does not run its finally block.
+        if (!started && span.isRecording()) {
+          span.end();
+        }
+        return originalReturn(value);
+      };
+      return iterator;
+    };
   }
 
   private async *_streamingWrapPromise({
@@ -939,7 +1033,11 @@ export class OpenAIInstrumentation extends InstrumentationBase {
     span.end();
   }
 
-  private _endResponsesSpan(span: Span, result: ResponsesResult) {
+  private _endResponsesSpan(
+    span: Span,
+    result: ResponsesResult,
+    finished = true,
+  ) {
     try {
       if (result.model) {
         span.setAttribute(ATTR_GEN_AI_RESPONSE_MODEL, result.model);
@@ -978,15 +1076,22 @@ export class OpenAIInstrumentation extends InstrumentationBase {
         }
       }
 
-      const outputMessages = buildOpenAIResponsesOutputMessage(result);
-      span.setAttribute(ATTR_GEN_AI_RESPONSE_FINISH_REASONS, [
-        outputMessages[0].finish_reason,
-      ]);
-      if (this._shouldSendPrompts()) {
-        span.setAttribute(
-          ATTR_GEN_AI_OUTPUT_MESSAGES,
-          JSON.stringify(outputMessages),
-        );
+      // An unfinished stream has neither a finish reason nor its full output.
+      if (finished) {
+        const outputMessages = buildOpenAIResponsesOutputMessage({
+          ...result,
+          // The SDK adds output_text to responses, but not to stream events.
+          output_text: result.output_text ?? getResponsesOutputText(result),
+        });
+        span.setAttribute(ATTR_GEN_AI_RESPONSE_FINISH_REASONS, [
+          outputMessages[0].finish_reason,
+        ]);
+        if (this._shouldSendPrompts()) {
+          span.setAttribute(
+            ATTR_GEN_AI_OUTPUT_MESSAGES,
+            JSON.stringify(outputMessages),
+          );
+        }
       }
     } catch (e) {
       this._diag.debug(e);
