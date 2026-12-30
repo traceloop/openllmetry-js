@@ -7,6 +7,14 @@ on:
   push:
     branches:
       - "main"
+  merge_group:
+    types: [checks_requested]
+
+# A new push to a PR cancels that PR's older run. Runs on main and in the merge queue have
+# no PR number, so each gets its own group and is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 # These jobs run code from pull requests, so the token stays read-only.
 permissions:
@@ -14,6 +22,28 @@ permissions:
   actions: read # nx-set-shas looks up the last successful run on main
 
 jobs:
+  cla-merge-queue:
+    name: CLA (merge queue)
+    runs-on: ubuntu-latest
+    # The required license/cla status is set by the CLA bot, which only reports on
+    # pull requests, never on the merge queue's gh-readonly-queue/* commits. Without
+    # this job, queued PRs would wait forever for it. Setting it here is safe: the
+    # ruleset requires license/cla on the PR itself, so a PR can only enter the
+    # queue after passing the real CLA check.
+    if: github.event_name == 'merge_group'
+    permissions:
+      statuses: write
+    steps:
+      - name: Report license/cla on the merge group commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
+            -f state=success \
+            -f context=license/cla \
+            -f description="CLA was verified on the pull request before it entered the merge queue"
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -29,7 +59,6 @@ jobs:
         with:
           cache: "pnpm"
           node-version-file: ".nvmrc"
-      - uses: nrwl/nx-set-shas@0e2d18b530b83b68263ff7b74e46b1ba300c83fc # v3.3.2
       - run: pnpm install --frozen-lockfile
       - run: pnpm nx run-many --targets=lint
       - run: pnpm prettier --check .
@@ -58,7 +87,13 @@ jobs:
         with:
           cache: "pnpm"
           node-version-file: ".nvmrc"
-      - uses: nrwl/nx-set-shas@0e2d18b530b83b68263ff7b74e46b1ba300c83fc # v3.3.2
+      - uses: nrwl/nx-set-shas@e602fada7ad5987b0f7b1905e7a99ea1c661514c # v5.1.0
+        with:
+          # On merge_group, the default (true) diffs against HEAD^1, which is the
+          # previous queue entry when several PRs are queued, so changes from PRs
+          # ahead in the queue would not count as affected. With false, the base is
+          # the last commit on main with a successful push run, as on push to main.
+          use-previous-merge-group-commit: false
       - run: pnpm install --frozen-lockfile
       - name: Build
         run: pnpm nx affected --target=build --parallel=3
