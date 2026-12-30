@@ -8,22 +8,28 @@ on:
     branches:
       - "main"
 
+# These jobs run code from pull requests, so the token stays read-only.
+permissions:
+  contents: read
+  actions: read # nx-set-shas looks up the last successful run on main
+
 jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - uses: pnpm/action-setup@v2
+      - uses: pnpm/action-setup@eae0cfeb286e66ffb5155f1a79b90583a127a68b # v2.4.1
         with:
           version: 10
-      - uses: actions/setup-node@v3
+      - uses: actions/setup-node@3235b876344d2a9aa001b8d1453c930bba69e610 # v3.9.1
         with:
           cache: "pnpm"
           node-version-file: ".nvmrc"
-      - uses: nrwl/nx-set-shas@v3
+      - uses: nrwl/nx-set-shas@0e2d18b530b83b68263ff7b74e46b1ba300c83fc # v3.3.2
       - run: pnpm install --frozen-lockfile
       - run: pnpm nx run-many --targets=lint
       - run: pnpm prettier --check .
@@ -40,23 +46,19 @@ jobs:
         image: chromadb/chroma
         ports:
           - 8000:8000
-    permissions:
-      contents: "read"
-      id-token: "write"
-      actions: "read"
-      pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - uses: pnpm/action-setup@v2
+      - uses: pnpm/action-setup@eae0cfeb286e66ffb5155f1a79b90583a127a68b # v2.4.1
         with:
           version: 10
-      - uses: actions/setup-node@v3
+      - uses: actions/setup-node@3235b876344d2a9aa001b8d1453c930bba69e610 # v3.9.1
         with:
           cache: "pnpm"
           node-version-file: ".nvmrc"
-      - uses: nrwl/nx-set-shas@v3
+      - uses: nrwl/nx-set-shas@0e2d18b530b83b68263ff7b74e46b1ba300c83fc # v3.3.2
       - run: pnpm install --frozen-lockfile
       - name: Build
         run: pnpm nx affected --target=build --parallel=3
