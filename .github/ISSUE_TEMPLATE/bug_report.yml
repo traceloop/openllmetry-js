@@ -46,10 +46,11 @@ body:
     attributes:
       label: "👟 Reproduction steps"
       description: "How do you trigger this bug? Please walk us through it step by step."
-      placeholder: "1. Go to '...'
+      placeholder: |
+        1. Go to '...'
         2. Click on '....'
         3. Scroll down to '....'
-        4. See error"
+        4. See error
   - type: textarea
     id: expected-behavior
     validations:

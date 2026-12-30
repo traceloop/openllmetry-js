@@ -39,7 +39,7 @@ pnpm prettier --check .                          # as in CI; --write to fix
 
 Inside a package directory: `pnpm test`, `pnpm test --grep "name pattern"`, `pnpm lint`, `pnpm lint:fix`. Running `pnpm test` directly does not build workspace dependencies, so build them first.
 
-The ChromaDB and Qdrant tests need local servers, which CI runs as services: `chromadb/chroma` on port 8000 and `qdrant/qdrant` on port 6333.
+The Qdrant tests need a local `qdrant/qdrant` server on port 6333, which CI runs as a service. The ChromaDB instrumentation and its tests are currently commented out.
 
 ## Testing and recordings
 
@@ -63,7 +63,7 @@ Instrumentations extend `InstrumentationBase` from `@opentelemetry/instrumentati
 - **No behavior change for the app.** A failure in telemetry code must not reach the application, and provider errors must still reach the caller. Guard telemetry code with `safeExecuteInTheMiddle`. Record provider errors on the span, end it, and rethrow.
 - **Streaming.** Pass every chunk through to the caller unchanged, and end the span when the stream finishes, fails or is abandoned.
 - **Context propagation.** Create spans in the caller's active context so they nest under the parent.
-- **Content privacy.** Record prompts, completions and tool arguments only when content tracing is on. Each instrumentation checks this in `_shouldSendPrompts()`, which reads the `CONTEXT_KEY_ALLOW_TRACE_CONTENT` context value and the `traceContent` config option.
+- **Content privacy.** Record prompts, completions and tool arguments only when content tracing is on. LLM and framework instrumentations check this in `_shouldSendPrompts()` (`shouldSendPrompts()` in LlamaIndex), which reads the `CONTEXT_KEY_ALLOW_TRACE_CONTENT` context value, then the `traceContent` config option. The vector DB instrumentations don't follow this yet: Qdrant checks only `traceContent`, and Pinecone checks neither. Don't copy them.
 
 ### Adding an instrumentation
 
