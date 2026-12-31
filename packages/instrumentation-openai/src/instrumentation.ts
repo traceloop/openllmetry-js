@@ -179,6 +179,7 @@ export class OpenAIInstrumentation extends InstrumentationBase {
           this.tracer,
           this._config.uploadBase64Image,
           this._config,
+          () => Boolean(this._shouldSendPrompts()),
         ),
       );
       this._wrap(
@@ -188,6 +189,7 @@ export class OpenAIInstrumentation extends InstrumentationBase {
           this.tracer,
           this._config.uploadBase64Image,
           this._config,
+          () => Boolean(this._shouldSendPrompts()),
         ),
       );
       this._wrap(
@@ -197,6 +199,7 @@ export class OpenAIInstrumentation extends InstrumentationBase {
           this.tracer,
           this._config.uploadBase64Image,
           this._config,
+          () => Boolean(this._shouldSendPrompts()),
         ),
       );
     }
@@ -256,6 +259,7 @@ export class OpenAIInstrumentation extends InstrumentationBase {
             this.tracer,
             this._config.uploadBase64Image,
             this._config,
+            () => Boolean(this._shouldSendPrompts()),
           ),
         );
         this._wrap(
@@ -265,6 +269,7 @@ export class OpenAIInstrumentation extends InstrumentationBase {
             this.tracer,
             this._config.uploadBase64Image,
             this._config,
+            () => Boolean(this._shouldSendPrompts()),
           ),
         );
         this._wrap(
@@ -274,6 +279,7 @@ export class OpenAIInstrumentation extends InstrumentationBase {
             this.tracer,
             this._config.uploadBase64Image,
             this._config,
+            () => Boolean(this._shouldSendPrompts()),
           ),
         );
       }
