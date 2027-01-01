@@ -163,21 +163,21 @@ export class CohereInstrumentation extends InstrumentationBase {
           return this._wrapStream(
             span,
             awaitedResult as AsyncIterable<cohere.Cohere.GenerateStreamedResponse>,
-            (message) => {
+            context.bind(context.active(), (message) => {
               if (message.eventType === "stream-end") {
                 this._setResponseSpanForGenerate(span, message.response);
               }
-            },
+            }),
           ) as T;
         } else if (type === "chat" && streaming) {
           return this._wrapStream(
             span,
             awaitedResult as AsyncIterable<cohere.Cohere.StreamedChatResponse>,
-            (message) => {
+            context.bind(context.active(), (message) => {
               if (message.eventType === "stream-end") {
                 this._setResponseSpanForChat(span, message.response);
               }
-            },
+            }),
           ) as T;
         } else if (type === "completion" && !streaming) {
           await this._endSpan({

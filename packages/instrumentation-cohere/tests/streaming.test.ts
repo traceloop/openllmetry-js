@@ -5,8 +5,10 @@ import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
-import { SpanStatusCode } from "@opentelemetry/api";
-import { Stream } from "cohere-ai/core/streaming-fetcher/Stream";
+import { context, SpanStatusCode } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { Stream } from "cohere-ai/core";
+import { CONTEXT_KEY_ALLOW_TRACE_CONTENT } from "@traceloop/ai-semantic-conventions";
 import { CohereInstrumentation } from "../src/instrumentation";
 
 const exporter = new InMemorySpanExporter();
@@ -77,6 +79,17 @@ inst.manuallyInstrument({ CohereClient } as any);
 const client: any = new CohereClient();
 
 describe("Cohere streaming passthrough (hermetic)", () => {
+  const contextManager = new AsyncLocalStorageContextManager();
+
+  before(() => {
+    context.setGlobalContextManager(contextManager.enable());
+  });
+
+  after(() => {
+    contextManager.disable();
+    context.disable();
+  });
+
   beforeEach(() => exporter.reset());
 
   it("chatStream yields every chunk to the consumer", async () => {
@@ -98,6 +111,40 @@ describe("Cohere streaming passthrough (hermetic)", () => {
     assert.strictEqual(sp[0].attributes["gen_ai.usage.prompt_tokens"], 7);
     assert.strictEqual(sp[0].attributes["gen_ai.usage.completion_tokens"], 3);
     assert.strictEqual(sp[0].status.code, SpanStatusCode.OK);
+  });
+
+  it("chatStream and generateStream keep the content opt-out of the calling context", async () => {
+    const optOut = context
+      .active()
+      .setValue(CONTEXT_KEY_ALLOW_TRACE_CONTENT, false);
+    const chat = await context.with(optOut, () =>
+      client.chatStream({ message: "hi" }),
+    );
+    for await (const _m of chat) {
+      /* drain outside the opt-out context */
+    }
+    const generate = await context.with(optOut, () =>
+      client.generateStream({ prompt: "hi" }),
+    );
+    for await (const _m of generate) {
+      /* drain outside the opt-out context */
+    }
+
+    const spans = exporter.getFinishedSpans();
+    assert.strictEqual(spans.length, 2);
+    for (const span of spans) {
+      const contentKeys = Object.keys(span.attributes).filter(
+        (key) =>
+          key.startsWith("gen_ai.prompt") ||
+          key.endsWith(".content") ||
+          key.endsWith(".role"),
+      );
+      assert.deepStrictEqual(
+        contentKeys,
+        [],
+        "no prompt or completion content may be recorded when content tracing is off",
+      );
+    }
   });
 
   it("generateStream yields every chunk to the consumer", async () => {
