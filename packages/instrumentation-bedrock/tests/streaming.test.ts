@@ -26,8 +26,12 @@ import * as http from "http";
 import * as zlib from "zlib";
 import * as bedrockModule from "@aws-sdk/client-bedrock-runtime";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
-import { SpanAttributes } from "@traceloop/ai-semantic-conventions";
 import {
+  CONTEXT_KEY_ALLOW_TRACE_CONTENT,
+  SpanAttributes,
+} from "@traceloop/ai-semantic-conventions";
+import {
+  ATTR_GEN_AI_OUTPUT_MESSAGES,
   ATTR_GEN_AI_USAGE_INPUT_TOKENS,
   ATTR_GEN_AI_USAGE_OUTPUT_TOKENS,
 } from "@opentelemetry/semantic-conventions/incubating";
@@ -193,6 +197,10 @@ describe("Bedrock streaming responses reach the caller", () => {
     const spans = memoryExporter.getFinishedSpans();
     assert.strictEqual(spans.length, 1);
     assert.strictEqual(spans[0].status.code, SpanStatusCode.OK);
+    assert.match(
+      String(spans[0].attributes[ATTR_GEN_AI_OUTPUT_MESSAGES]),
+      /north, /,
+    );
   });
 
   it("records an error on the span when the stream fails mid-way", async () => {
@@ -209,5 +217,46 @@ describe("Bedrock streaming responses reach the caller", () => {
     assert.strictEqual(spans.length, 1);
     assert.strictEqual(spans[0].status.code, SpanStatusCode.ERROR);
     assert.ok(spans[0].events.some((e) => e.name === "exception"));
+    assert.match(
+      String(spans[0].attributes[ATTR_GEN_AI_OUTPUT_MESSAGES]),
+      /north, /,
+    );
+  });
+
+  it("keeps the content opt-out of the calling context when the stream is read outside it", async () => {
+    const optOut = context
+      .active()
+      .setValue(CONTEXT_KEY_ALLOW_TRACE_CONTENT, false);
+    const response = await context.with(optOut, () => send());
+
+    for await (const value of response.body!) {
+      assert.ok(value.chunk);
+    }
+
+    const spans = memoryExporter.getFinishedSpans();
+    assert.strictEqual(spans.length, 1);
+    assert.strictEqual(
+      spans[0].attributes[ATTR_GEN_AI_OUTPUT_MESSAGES],
+      undefined,
+    );
+  });
+
+  it("keeps the content opt-out when the caller stops reading early", async () => {
+    const optOut = context
+      .active()
+      .setValue(CONTEXT_KEY_ALLOW_TRACE_CONTENT, false);
+    const response = await context.with(optOut, () => send());
+
+    for await (const value of response.body!) {
+      assert.ok(value.chunk);
+      break;
+    }
+
+    const spans = memoryExporter.getFinishedSpans();
+    assert.strictEqual(spans.length, 1);
+    assert.strictEqual(
+      spans[0].attributes[ATTR_GEN_AI_OUTPUT_MESSAGES],
+      undefined,
+    );
   });
 });

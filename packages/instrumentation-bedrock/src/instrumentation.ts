@@ -318,20 +318,29 @@ export class BedrockInstrumentation extends InstrumentationBase {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const plugin = this;
     let ended = false;
+    const recordChunk = context.bind(
+      context.active(),
+      plugin._recordStreamChunk.bind(plugin),
+    );
+    const shouldSendPrompts = context.bind(context.active(), () =>
+      plugin._shouldSendPrompts(),
+    );
     return {
       [Symbol.asyncIterator]: async function* () {
         let streamedContent = "";
         let failed = false;
+        const state = { finished: false };
         try {
           for await (const value of stream) {
             if (!ended) {
               try {
-                streamedContent = plugin._recordStreamChunk({
+                streamedContent = recordChunk({
                   span,
                   value,
                   modelVendor,
                   operationName,
                   streamedContent,
+                  state,
                 });
               } catch (e) {
                 plugin._diag.debug(e);
@@ -353,6 +362,25 @@ export class BedrockInstrumentation extends InstrumentationBase {
         } finally {
           if (!ended) {
             ended = true;
+            if (!state.finished && streamedContent !== "") {
+              try {
+                if (shouldSendPrompts()) {
+                  span.setAttribute(
+                    ATTR_GEN_AI_OUTPUT_MESSAGES,
+                    formatOutputMessage(
+                      streamedContent,
+                      null,
+                      {},
+                      operationName,
+                      mapBedrockContentBlock,
+                    ),
+                  );
+                }
+              } catch (e) {
+                plugin._diag.debug(e);
+                plugin._config.exceptionLogger?.(e);
+              }
+            }
             if (!failed) {
               span.setStatus({ code: SpanStatusCode.OK });
             }
@@ -369,12 +397,14 @@ export class BedrockInstrumentation extends InstrumentationBase {
     modelVendor,
     operationName,
     streamedContent,
+    state,
   }: {
     span: Span;
     value: bedrock.ResponseStream;
     modelVendor: string;
     operationName: string;
     streamedContent: string;
+    state: { finished: boolean };
   }): string {
     const jsonString = new TextDecoder().decode(value.chunk?.bytes);
     const parsedResponse = JSON.parse(jsonString);
@@ -418,6 +448,7 @@ export class BedrockInstrumentation extends InstrumentationBase {
         const finishReasons = responseAttributes[
           ATTR_GEN_AI_RESPONSE_FINISH_REASONS
         ] as string[];
+        state.finished = true;
         responseAttributes[ATTR_GEN_AI_OUTPUT_MESSAGES] = formatOutputMessage(
           streamedContent,
           finishReasons[0] ?? null,
