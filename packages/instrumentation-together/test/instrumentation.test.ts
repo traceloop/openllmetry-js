@@ -58,6 +58,7 @@ describe("Test Together instrumentation", async function () {
     adapters: ["node-http"],
     persister: "fs",
     recordIfMissing: process.env.RECORD_MODE === "NEW",
+    recordFailedRequests: true,
     matchRequestsBy: {
       headers: false,
     },
@@ -84,6 +85,10 @@ describe("Test Together instrumentation", async function () {
       recording.request.headers = recording.request.headers.filter(
         ({ name }: { name: string }) => name !== "authorization",
       );
+      recording.response.headers = recording.response.headers.filter(
+        ({ name }: { name: string }) => name !== "set-cookie",
+      );
+      recording.response.cookies = [];
     });
   });
 
@@ -209,6 +214,7 @@ describe("Test Together instrumentation", async function () {
 
       assert.ok(result);
       assert.ok(completionSpan);
+      assert.strictEqual(completionSpan.status.code, SpanStatusCode.OK);
       assert.strictEqual(
         completionSpan.attributes[`${ATTR_GEN_AI_PROMPT}.0.role`],
         "user",
@@ -642,18 +648,10 @@ describe("Test Together instrumentation", async function () {
         "together-ai"
       );
       failingClient = new togetherModule.Together({
-        apiKey: "test",
+        apiKey: "sk-invalid-key-for-recordings",
         maxRetries: 0,
       });
     });
-
-    const mockFailure = (polly: Polly, path: string) => {
-      polly.server
-        .post(`https://api.together.xyz/v1/${path}`)
-        .intercept((_req, res) => {
-          res.status(500).json({ error: { message: "upstream failure" } });
-        });
-    };
 
     const assertErrorSpan = (name: string) => {
       const spans = memoryExporter.getFinishedSpans();
@@ -664,39 +662,53 @@ describe("Test Together instrumentation", async function () {
       assert.ok(span.status.message);
       assert.strictEqual(
         span.attributes[ATTR_ERROR_TYPE],
-        "InternalServerError",
+        "AuthenticationError",
       );
       assert.ok(span.events.some((e) => e.name === "exception"));
     };
 
-    it("should end a chat span with error status when the request fails", async function () {
-      mockFailure(this.polly as Polly, "chat/completions");
+    const withUnhandledRejections = async (run: () => Promise<void>) => {
+      const seen: unknown[] = [];
+      const saved = process.listeners("unhandledRejection");
+      process.removeAllListeners("unhandledRejection");
+      process.on("unhandledRejection", (reason) => seen.push(reason));
+      try {
+        await run();
+        for (let i = 0; i < 50 && seen.length === 0; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      } finally {
+        process.removeAllListeners("unhandledRejection");
+        saved.forEach((listener) => process.on("unhandledRejection", listener));
+      }
+      return seen;
+    };
+
+    it("should end a chat span with error status when the request fails", async () => {
       await assert.rejects(
         failingClient.chat.completions.create({
           model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
           messages: [{ role: "user", content: "Hello" }],
         }),
-        (e: { status?: number }) => e.status === 500,
+        (e: { status?: number }) => e.status === 401,
       );
 
       assertErrorSpan("together.chat");
     });
 
-    it("should end a completion span with error status when the request fails", async function () {
-      mockFailure(this.polly as Polly, "completions");
+    it("should end a completion span with error status when the request fails", async () => {
       await assert.rejects(
         failingClient.completions.create({
           model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
           prompt: "Hello",
         }),
-        (e: { status?: number }) => e.status === 500,
+        (e: { status?: number }) => e.status === 401,
       );
 
       assertErrorSpan("together.completion");
     });
 
-    it("should end a streaming chat span with error status when the request fails", async function () {
-      mockFailure(this.polly as Polly, "chat/completions");
+    it("should end a streaming chat span with error status when the request fails", async () => {
       await assert.rejects(
         (async () => {
           const stream = await failingClient.chat.completions.create({
@@ -709,41 +721,54 @@ describe("Test Together instrumentation", async function () {
             chunks.push(chunk);
           }
         })(),
-        (e: { status?: number }) => e.status === 500,
+        (e: { status?: number }) => e.status === 401,
       );
 
       assertErrorSpan("together.chat");
     });
 
-    it("should set OK status on a successful call", async function () {
-      const { server } = this.polly as Polly;
-      server
-        .post("https://api.together.xyz/v1/chat/completions")
-        .intercept((_req, res) => {
-          res.status(200).json({
-            id: "together-ok-test-001",
-            object: "chat.completion",
-            created: 1700000000,
+    it("should end a streaming completion span with error status when the request fails", async () => {
+      await assert.rejects(
+        (async () => {
+          const stream = await failingClient.completions.create({
             model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
-            choices: [
-              {
-                index: 0,
-                message: { role: "assistant", content: "Hi" },
-                finish_reason: "stop",
-              },
-            ],
-            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+            prompt: "Hello",
+            stream: true,
           });
-        });
+          const chunks = [];
+          for await (const chunk of stream) {
+            chunks.push(chunk);
+          }
+        })(),
+        (e: { status?: number }) => e.status === 401,
+      );
 
-      await failingClient.chat.completions.create({
-        model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
-        messages: [{ role: "user", content: "Hello" }],
+      assertErrorSpan("together.completion");
+    });
+
+    it("should raise an unhandled rejection when a failing call is never awaited", async () => {
+      const seen = await withUnhandledRejections(async () => {
+        failingClient.chat.completions.create({
+          model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+          messages: [{ role: "user", content: "Hello unhandled" }],
+        });
       });
 
-      const spans = memoryExporter.getFinishedSpans();
-      assert.strictEqual(spans.length, 1);
-      assert.strictEqual(spans[0].status.code, SpanStatusCode.OK);
+      assert.strictEqual(seen.length, 1);
+    });
+
+    it("should not raise an unhandled rejection when the caller handles the failure", async () => {
+      const seen = await withUnhandledRejections(async () => {
+        await failingClient.chat.completions
+          .create({
+            model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+            messages: [{ role: "user", content: "Hello handled" }],
+          })
+          .catch(() => undefined);
+      });
+
+      assert.strictEqual(seen.length, 0);
+      assertErrorSpan("together.chat");
     });
   });
 });
