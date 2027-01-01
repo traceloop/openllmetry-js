@@ -14,7 +14,14 @@
  * limitations under the License.
  */
 import type * as togetherai from "together-ai";
-import { context, trace, Span, Attributes, SpanKind } from "@opentelemetry/api";
+import {
+  context,
+  trace,
+  Span,
+  Attributes,
+  SpanKind,
+  SpanStatusCode,
+} from "@opentelemetry/api";
 import {
   InstrumentationBase,
   InstrumentationModuleDefinition,
@@ -38,6 +45,7 @@ import {
   ATTR_GEN_AI_USAGE_PROMPT_TOKENS,
   ATTR_GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
 } from "@opentelemetry/semantic-conventions/incubating";
+import { ATTR_ERROR_TYPE } from "@opentelemetry/semantic-conventions";
 import { TogetherAIInstrumentationConfig } from "./types";
 import type { Completion } from "together-ai/resources";
 
@@ -55,6 +63,8 @@ import {
   CompletionCreateParamsStreaming as CompletionCreateParamsStreaming,
   CompletionCreateParamsNonStreaming as CompletionCreateParamsNonStreaming,
 } from "together-ai/resources";
+
+type StreamChunk<P> = Awaited<P> extends AsyncIterable<infer U> ? U : never;
 
 type CompletionCreateParamsStreamingType =
   | ChatCompletionCreateParamsStreaming
@@ -333,8 +343,7 @@ export class TogetherInstrumentation extends InstrumentationBase {
         object: "chat.completion",
       };
 
-      const stream = await promise;
-      for await (const chunk of stream) {
+      for await (const chunk of this._recordStreamErrors(span, promise)) {
         yield chunk;
 
         result.id = chunk.id;
@@ -429,7 +438,7 @@ export class TogetherInstrumentation extends InstrumentationBase {
         },
       };
 
-      for await (const chunk of await promise) {
+      for await (const chunk of this._recordStreamErrors(span, promise)) {
         yield chunk;
 
         try {
@@ -462,12 +471,33 @@ export class TogetherInstrumentation extends InstrumentationBase {
     }
   }
 
+  private async *_recordStreamErrors<
+    P extends PromiseLike<AsyncIterable<unknown>>,
+  >(span: Span, promise: P): AsyncGenerator<StreamChunk<P>> {
+    try {
+      for await (const chunk of await promise) {
+        yield chunk as StreamChunk<P>;
+      }
+    } catch (error) {
+      this._recordError(span, error);
+      throw error;
+    }
+  }
+
+  private _recordError(span: Span, error: unknown) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    span.setAttribute(ATTR_ERROR_TYPE, err.constructor.name);
+    span.recordException(err);
+    span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+    span.end();
+  }
+
   private _wrapPromise<T>(
     type: "chat" | "completion",
     span: Span,
     promise: APIPromise<T>,
   ): APIPromise<T> {
-    return promise._thenUnwrap((result) => {
+    const wrapped = promise._thenUnwrap((result) => {
       if (type === "chat") {
         this._endSpan({
           type,
@@ -484,7 +514,27 @@ export class TogetherInstrumentation extends InstrumentationBase {
 
       return result;
     });
+
+    const parse = (wrapped as { parse?: () => Promise<T> }).parse?.bind(
+      wrapped,
+    );
+    if (parse) {
+      let watching = false;
+      (wrapped as { parse?: () => Promise<T> }).parse = () => {
+        const parsed = parse();
+        if (!watching) {
+          watching = true;
+          parsed.then(undefined, (error: unknown) =>
+            this._recordError(span, error),
+          );
+        }
+        return parsed;
+      };
+    }
+
+    return wrapped;
   }
+
   private _shouldSendPrompts() {
     const contextShouldSendPrompts = context
       .active()
@@ -608,6 +658,7 @@ export class TogetherInstrumentation extends InstrumentationBase {
       this._config.exceptionLogger?.(e);
     }
 
+    span.setStatus({ code: SpanStatusCode.OK });
     span.end();
   }
 }

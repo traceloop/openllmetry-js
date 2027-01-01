@@ -16,7 +16,7 @@
 
 import * as assert from "assert";
 
-import { context } from "@opentelemetry/api";
+import { context, SpanStatusCode } from "@opentelemetry/api";
 import { AsyncHooksContextManager } from "@opentelemetry/context-async-hooks";
 import {
   NodeTracerProvider,
@@ -32,6 +32,7 @@ import { Polly, setupMocha as setupPolly } from "@pollyjs/core";
 import NodeHttpAdapter from "@pollyjs/adapter-node-http";
 import FSPersister from "@pollyjs/persister-fs";
 import { SpanAttributes } from "@traceloop/ai-semantic-conventions";
+import { ATTR_ERROR_TYPE } from "@opentelemetry/semantic-conventions";
 import {
   ATTR_GEN_AI_COMPLETION,
   ATTR_GEN_AI_PROMPT,
@@ -57,6 +58,7 @@ describe("Test Together instrumentation", async function () {
     adapters: ["node-http"],
     persister: "fs",
     recordIfMissing: process.env.RECORD_MODE === "NEW",
+    recordFailedRequests: true,
     matchRequestsBy: {
       headers: false,
     },
@@ -83,6 +85,10 @@ describe("Test Together instrumentation", async function () {
       recording.request.headers = recording.request.headers.filter(
         ({ name }: { name: string }) => name !== "authorization",
       );
+      recording.response.headers = recording.response.headers.filter(
+        ({ name }: { name: string }) => name !== "set-cookie",
+      );
+      recording.response.cookies = [];
     });
   });
 
@@ -208,6 +214,7 @@ describe("Test Together instrumentation", async function () {
 
       assert.ok(result);
       assert.ok(completionSpan);
+      assert.strictEqual(completionSpan.status.code, SpanStatusCode.OK);
       assert.strictEqual(
         completionSpan.attributes[`${ATTR_GEN_AI_PROMPT}.0.role`],
         "user",
@@ -631,5 +638,137 @@ describe("Test Together instrumentation", async function () {
       span.attributes[ATTR_GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS],
       12,
     );
+  });
+
+  describe("API errors", () => {
+    let failingClient: TogetherAIModule.Together;
+
+    beforeEach(async () => {
+      const togetherModule: typeof TogetherAIModule = await import(
+        "together-ai"
+      );
+      failingClient = new togetherModule.Together({
+        apiKey: "sk-invalid-key-for-recordings",
+        maxRetries: 0,
+      });
+    });
+
+    const assertErrorSpan = (name: string) => {
+      const spans = memoryExporter.getFinishedSpans();
+      assert.strictEqual(spans.length, 1);
+      const span = spans[0];
+      assert.strictEqual(span.name, name);
+      assert.strictEqual(span.status.code, SpanStatusCode.ERROR);
+      assert.ok(span.status.message);
+      assert.strictEqual(
+        span.attributes[ATTR_ERROR_TYPE],
+        "AuthenticationError",
+      );
+      assert.ok(span.events.some((e) => e.name === "exception"));
+    };
+
+    const withUnhandledRejections = async (run: () => Promise<void>) => {
+      const seen: unknown[] = [];
+      const saved = process.listeners("unhandledRejection");
+      process.removeAllListeners("unhandledRejection");
+      process.on("unhandledRejection", (reason) => seen.push(reason));
+      try {
+        await run();
+        for (let i = 0; i < 50 && seen.length === 0; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      } finally {
+        process.removeAllListeners("unhandledRejection");
+        saved.forEach((listener) => process.on("unhandledRejection", listener));
+      }
+      return seen;
+    };
+
+    it("should end a chat span with error status when the request fails", async () => {
+      await assert.rejects(
+        failingClient.chat.completions.create({
+          model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+          messages: [{ role: "user", content: "Hello" }],
+        }),
+        (e: { status?: number }) => e.status === 401,
+      );
+
+      assertErrorSpan("together.chat");
+    });
+
+    it("should end a completion span with error status when the request fails", async () => {
+      await assert.rejects(
+        failingClient.completions.create({
+          model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+          prompt: "Hello",
+        }),
+        (e: { status?: number }) => e.status === 401,
+      );
+
+      assertErrorSpan("together.completion");
+    });
+
+    it("should end a streaming chat span with error status when the request fails", async () => {
+      await assert.rejects(
+        (async () => {
+          const stream = await failingClient.chat.completions.create({
+            model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+            messages: [{ role: "user", content: "Hello" }],
+            stream: true,
+          });
+          const chunks = [];
+          for await (const chunk of stream) {
+            chunks.push(chunk);
+          }
+        })(),
+        (e: { status?: number }) => e.status === 401,
+      );
+
+      assertErrorSpan("together.chat");
+    });
+
+    it("should end a streaming completion span with error status when the request fails", async () => {
+      await assert.rejects(
+        (async () => {
+          const stream = await failingClient.completions.create({
+            model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+            prompt: "Hello",
+            stream: true,
+          });
+          const chunks = [];
+          for await (const chunk of stream) {
+            chunks.push(chunk);
+          }
+        })(),
+        (e: { status?: number }) => e.status === 401,
+      );
+
+      assertErrorSpan("together.completion");
+    });
+
+    it("should raise an unhandled rejection when a failing call is never awaited", async () => {
+      const seen = await withUnhandledRejections(async () => {
+        failingClient.chat.completions.create({
+          model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+          messages: [{ role: "user", content: "Hello unhandled" }],
+        });
+      });
+
+      assert.strictEqual(seen.length, 1);
+    });
+
+    it("should not raise an unhandled rejection when the caller handles the failure", async () => {
+      const seen = await withUnhandledRejections(async () => {
+        await failingClient.chat.completions
+          .create({
+            model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+            messages: [{ role: "user", content: "Hello handled" }],
+          })
+          .catch(() => undefined);
+      });
+
+      assert.strictEqual(seen.length, 0);
+      assertErrorSpan("together.chat");
+    });
   });
 });
