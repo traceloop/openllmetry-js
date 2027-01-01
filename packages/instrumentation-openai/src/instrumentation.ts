@@ -84,7 +84,7 @@ import { encodingForModel, TiktokenModel, Tiktoken } from "js-tiktoken";
 // The actual import is handled at runtime via require() calls in the _wrapPromise method
 type APIPromiseType<T> = Promise<T> & {
   _thenUnwrap: <U>(onFulfilled: (value: T) => U) => APIPromiseType<U>;
-  asResponse: () => Promise<Response>;
+  parse?: () => Promise<T>;
 };
 
 type StreamChunk<P> = Awaited<P> extends AsyncIterable<infer U> ? U : never;
@@ -875,9 +875,20 @@ export class OpenAIInstrumentation extends InstrumentationBase {
 
       return result;
     });
-    promise
-      .asResponse()
-      .then(undefined, (err: unknown) => this._endSpanWithError(span, err));
+    const parse = wrapped.parse?.bind(wrapped);
+    if (parse) {
+      let watching = false;
+      wrapped.parse = () => {
+        const parsed = parse();
+        if (!watching) {
+          watching = true;
+          parsed.then(undefined, (err: unknown) =>
+            this._endSpanWithError(span, err),
+          );
+        }
+        return parsed;
+      };
+    }
     return wrapped;
   }
 

@@ -66,7 +66,7 @@ describe("Test OpenAI instrumentation", async function () {
     adapters: ["node-http", "fetch"],
     persister: "fs",
     recordIfMissing: process.env.RECORD_MODE === "NEW",
-    recordFailedRequests: false,
+    recordFailedRequests: true,
     mode: process.env.RECORD_MODE === "NEW" ? "record" : "replay",
     adapterOptions: {
       "node-http": {
@@ -127,6 +127,10 @@ describe("Test OpenAI instrumentation", async function () {
         recording.request.headers = recording.request.headers.filter(
           ({ name }: { name: string }) => name !== "authorization",
         );
+        recording.response.headers = recording.response.headers.filter(
+          ({ name }: { name: string }) => name !== "set-cookie",
+        );
+        recording.response.cookies = [];
       });
 
       // Set passthrough mode for image generation endpoints during recording
@@ -352,20 +356,18 @@ describe("Test OpenAI instrumentation", async function () {
     );
   });
 
-  it("should end the span with error status when the chat request fails", async function () {
-    const { server } = this.polly as Polly;
-    server
-      .post("https://api.openai.com/v1/chat/completions")
-      .intercept((_req, res) => {
-        res.status(500).json({ error: { message: "boom" } });
-      });
-
+  const invalidKeyClient = async () => {
     const openAIModule: typeof OpenAIModule = await import("openai");
     const fetch = (await import("node-fetch")).default;
-    const client = new openAIModule.OpenAI({
+    return new openAIModule.OpenAI({
+      apiKey: "sk-invalid-key-for-recordings",
       fetch: fetch as any,
       maxRetries: 0,
     });
+  };
+
+  it("should end the span with error status when the chat request fails", async () => {
+    const client = await invalidKeyClient();
 
     await assert.rejects(
       client.chat.completions.create({
@@ -379,7 +381,7 @@ describe("Test OpenAI instrumentation", async function () {
     assert.strictEqual(spans[0].status.code, SpanStatusCode.ERROR);
     assert.strictEqual(
       spans[0].attributes[ATTR_ERROR_TYPE],
-      "InternalServerError",
+      "AuthenticationError",
     );
     assert.strictEqual(spans[0].events[0].name, "exception");
     assert.ok(spans[0].status.message);
@@ -423,20 +425,8 @@ describe("Test OpenAI instrumentation", async function () {
     assert.strictEqual((await res.json()).id, "chatcmpl-asresponse");
   });
 
-  it("should end the span with error status when the responses request fails", async function () {
-    const { server } = this.polly as Polly;
-    server
-      .post("https://api.openai.com/v1/responses")
-      .intercept((_req, res) => {
-        res.status(500).json({ error: { message: "boom" } });
-      });
-
-    const openAIModule: typeof OpenAIModule = await import("openai");
-    const fetch = (await import("node-fetch")).default;
-    const client = new openAIModule.OpenAI({
-      fetch: fetch as any,
-      maxRetries: 0,
-    });
+  it("should end the span with error status when the responses request fails", async () => {
+    const client = await invalidKeyClient();
 
     await assert.rejects(
       client.responses.create({
@@ -450,20 +440,8 @@ describe("Test OpenAI instrumentation", async function () {
     assert.strictEqual(spans[0].status.code, SpanStatusCode.ERROR);
   });
 
-  it("should end the span with error status when the streaming chat request fails", async function () {
-    const { server } = this.polly as Polly;
-    server
-      .post("https://api.openai.com/v1/chat/completions")
-      .intercept((_req, res) => {
-        res.status(500).json({ error: { message: "boom" } });
-      });
-
-    const openAIModule: typeof OpenAIModule = await import("openai");
-    const fetch = (await import("node-fetch")).default;
-    const client = new openAIModule.OpenAI({
-      fetch: fetch as any,
-      maxRetries: 0,
-    });
+  it("should end the span with error status when the streaming chat request fails", async () => {
+    const client = await invalidKeyClient();
 
     await assert.rejects(async () => {
       const stream = await client.chat.completions.create({
@@ -481,24 +459,12 @@ describe("Test OpenAI instrumentation", async function () {
     assert.strictEqual(spans[0].status.code, SpanStatusCode.ERROR);
     assert.strictEqual(
       spans[0].attributes[ATTR_ERROR_TYPE],
-      "InternalServerError",
+      "AuthenticationError",
     );
   });
 
-  it("should end the span with error status when the streaming completion request fails", async function () {
-    const { server } = this.polly as Polly;
-    server
-      .post("https://api.openai.com/v1/completions")
-      .intercept((_req, res) => {
-        res.status(500).json({ error: { message: "boom" } });
-      });
-
-    const openAIModule: typeof OpenAIModule = await import("openai");
-    const fetch = (await import("node-fetch")).default;
-    const client = new openAIModule.OpenAI({
-      fetch: fetch as any,
-      maxRetries: 0,
-    });
+  it("should end the span with error status when the streaming completion request fails", async () => {
+    const client = await invalidKeyClient();
 
     await assert.rejects(async () => {
       const stream = await client.completions.create({
@@ -511,6 +477,53 @@ describe("Test OpenAI instrumentation", async function () {
       }
     });
 
+    const spans = memoryExporter.getFinishedSpans();
+    assert.strictEqual(spans.length, 1);
+    assert.strictEqual(spans[0].status.code, SpanStatusCode.ERROR);
+  });
+
+  it("should raise an unhandled rejection when a failing call is never awaited", async () => {
+    const client = await invalidKeyClient();
+    const seen: unknown[] = [];
+    const saved = process.listeners("unhandledRejection");
+    process.removeAllListeners("unhandledRejection");
+    process.on("unhandledRejection", (reason) => seen.push(reason));
+    try {
+      client.chat.completions.create({
+        messages: [{ role: "user", content: "Tell me a joke" }],
+        model: "gpt-3.5-turbo",
+      });
+      for (let i = 0; i < 50 && seen.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    } finally {
+      process.removeAllListeners("unhandledRejection");
+      saved.forEach((listener) => process.on("unhandledRejection", listener));
+    }
+
+    assert.strictEqual(seen.length, 1);
+  });
+
+  it("should not raise an unhandled rejection when the caller handles the failure", async () => {
+    const client = await invalidKeyClient();
+    const seen: unknown[] = [];
+    const saved = process.listeners("unhandledRejection");
+    process.removeAllListeners("unhandledRejection");
+    process.on("unhandledRejection", (reason) => seen.push(reason));
+    try {
+      await client.chat.completions
+        .create({
+          messages: [{ role: "user", content: "Tell me a joke" }],
+          model: "gpt-3.5-turbo",
+        })
+        .catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      process.removeAllListeners("unhandledRejection");
+      saved.forEach((listener) => process.on("unhandledRejection", listener));
+    }
+
+    assert.strictEqual(seen.length, 0);
     const spans = memoryExporter.getFinishedSpans();
     assert.strictEqual(spans.length, 1);
     assert.strictEqual(spans[0].status.code, SpanStatusCode.ERROR);
